@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-**手表电源监测** · 运行 `python -m openm454.vddf` 打开中文窗口，设置 A2 的低压阈值和持续时间。详见[接线、试采和结果说明](docs/VDDF.md)。
+**手表电源监测** · 运行 `python -m openm454.vddf` 打开中文窗口，设置 A2 的低压阈值、持续时间和 STALL 重试次数。详见[接线、试采和断流恢复说明](docs/VDDF.md)。
 
 [![CI](https://github.com/FrostFlops/openm454/actions/workflows/ci.yml/badge.svg)](https://github.com/FrostFlops/openm454/actions/workflows/ci.yml)
 

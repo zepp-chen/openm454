@@ -1283,8 +1283,12 @@ def main(argv=None):
     stale = False
     try:
         scope.open(reload_fpga=args.cmd == 'recover')
-        if args.cmd in ('watch', 'stream', 'log'):   # once this process holds the scope (a BUSY one must not clear
-            _clear_stop_request()                    # a request meant for the run that holds it)
+        if args.cmd in ('watch', 'stream', 'log'):
+            # Only the process holding the scope may clear a stale request.
+            # The original VDDF child already cleared stale requests. Preserve a stop
+            # issued while its replacement was starting or opening the device.
+            if not (args.cmd == 'log' and os.getenv('OPENM454_VDDF_RETRY') == '1'):
+                _clear_stop_request()
         try:
             if args.cmd == 'info':
                 _emit({'ok': True, 'cmd': 'info', **scope.info()})
