@@ -80,7 +80,8 @@ def test_trial_summary(tmp_path, monkeypatch):
     assert cmd[cmd.index('--duration') + 1] == '2s'
     assert launch.call_args.kwargs['env']['OPENM454_VDDF_MV'] == '590'
     assert launch.call_args.kwargs['env']['OPENM454_VDDF_US'] == '20'
-    assert reports[0]['vddf'] == reports[1]['vddf'] == dict(threshold_mv=590, low_us=20, post_s=1)
+    assert reports[0]['vddf'] == reports[1]['vddf'] == dict(threshold_mv=590, low_us=20, post_s=1,
+                                                            mode='duration', required_points=201)
     assert json.loads(path.with_suffix('.json').read_text()) == reports[1]
 
 
@@ -103,7 +104,13 @@ def test_ring_retains_event_and_post_window(tmp_path, monkeypatch):
 
     scope = FakeScope(stream, pl['packet_bytes'], clock=Paced(), max_transfers=2000)
     h = Hook(vddf_hook.__file__)
-    res = logger.run(scope, settings(*channels), pl, str(tmp_path / 'watch'), hook=h)
+    reports = []
+    res = logger.run(scope, settings(*channels), pl, str(tmp_path / 'watch'), hook=h, emit=reports.append)
+    progress = [r['hook_progress'] for r in reports if 'hook_progress' in r]
+    assert progress[0]['crossings'] == progress[0]['short_pulses'] == 1
+    assert progress[0]['longest_points'] == 3 and not progress[0]['confirmed']
+    assert progress[-1]['confirmed'] and progress[-1]['crossings'] == 2
+    assert res['hook']['events'] == len([r for r in reports if 'event' in r]) == 2
     assert res['ok'] and res['acq']['stop_reason'] == 'hook'
     result = res['hook']['result']
     assert result['short_pulses'] == 1 and result['post_complete']
@@ -113,3 +120,63 @@ def test_ring_retains_event_and_post_window(tmp_path, monkeypatch):
     first = round(rate * res['files']['t0_s'])
     assert 0 < first < 140_000 and first + len(cap.analog['A2']) > 240_005
     np.testing.assert_array_equal(cap.analog['A2'], an[2][first:first + len(cap.analog['A2'])])
+
+
+def run_mode(pieces, mode, points=2, us=0.1):
+    scale = {'A2': {'zero_code': 100, 'volts_per_code': .01, 'probe': 1}}
+    m = vddf_hook.Monitor(.58, us, mode=mode, points=points)
+    m.setup(dict(rate_hz=10e6, scale=scale))
+    snapshots = []
+    for samples in pieces:
+        m.process(Block({'A2': np.asarray(samples, np.uint8)}, m.seen / m.rate,
+                        len(samples), m.rate, scale, ['A2'], []))
+        snapshots.append(m.stats())
+    return m.finish({}), snapshots
+
+
+@pytest.mark.parametrize('mode,points,us,start,confirmed,filtered', [
+    ('direct', 2, .1, 3, 3, 0), ('points', 1, .1, 3, 3, 0),
+    ('duration', 2, .1, 5, 6, 1), ('points', 2, .1, 5, 6, 1),
+    ('points', 3, .1, 8, 10, 2), ('duration', 2, .11, 8, 10, 2)])
+def test_modes_across_blocks(mode, points, us, start, confirmed, filtered):
+    result, snapshots = run_mode([[120, 120], [158, 130], [158, 130], [130],
+                                  [158, 130, 130], [130, 130, 158]], mode, points, us)
+    assert not snapshots[0]['armed'] and snapshots[0]['crossings'] == 0
+    assert result['event']['fall_sample'] == start
+    assert result['event']['confirmed_sample'] == confirmed
+    assert result['short_pulses'] == filtered
+    assert result['crossings'] == filtered + 1
+    assert result['longest_points'] == {3: 1, 5: 2, 8: 4}[start]
+
+
+def test_pending_pulse_not_double_counted_or_filtered_early():
+    result, snapshots = run_mode([[160, 120], [120], [120, 120], [160, 120]], 'points', 5)
+    assert [s['crossings'] for s in snapshots] == [1, 1, 1, 2]
+    assert [s['short_pulses'] for s in snapshots] == [0, 0, 0, 1]
+    assert result['longest_us'] == .3 and result['event'] is None
+    assert '脉宽未知' in vddf.summary(snapshots[0])
+    assert '101' in vddf.describe('duration', 10, 2)
+
+
+@pytest.mark.parametrize('bad', [0, -1, 1.5, 10000001])
+def test_invalid_point_count(bad):
+    with pytest.raises(ValueError):
+        vddf_hook.Monitor(.58, .1, mode='points', points=bad)
+
+
+@pytest.mark.parametrize('mode,count', [('direct', 1), ('points', 3), ('duration', 2)])
+def test_hook_modes_and_stats_do_not_issue_spurious_events(monkeypatch, mode, count):
+    monkeypatch.setenv('OPENM454_VDDF_MODE', mode)
+    monkeypatch.setenv('OPENM454_VDDF_MV', '580')
+    monkeypatch.setenv('OPENM454_VDDF_POINTS', '3')
+    monkeypatch.setenv('OPENM454_VDDF_US', '0.1')
+    hook = Hook(vddf_hook.__file__)
+    scale = {'A2': {'zero_code': 100, 'volts_per_code': .01, 'probe': 1}}
+    hook.setup(dict(rate_hz=10e6, scale=scale))
+    def push(samples):
+        return hook.call(Block({'A2': samples}, 0, len(samples), 10e6, scale, ['A2'], []))
+    assert push(np.full(10000000, 160, dtype=np.uint8)) is None
+    assert hook.events == 0 and not hook.stop
+    result = push(np.array([120, 120, 120], np.uint8))
+    assert result['required_points'] == count and result['mode'] == mode
+    assert result['confirmed_sample'] == 10000000 + count - 1

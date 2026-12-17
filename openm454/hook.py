@@ -23,6 +23,7 @@ The hook runs in the thread that decodes the data, so it must keep up: its time 
 the final 'hook' block). If it falls behind, the queue grows and the run stops with HOST_TOO_SLOW before data could be
 lost. An exception in the hook stops the run with HOOK_ERROR (the data so far is kept). The scope is busy recording:
 the hook must not talk to it (no openm454 commands); anything else (files, sockets, serial ports) is fine.
+Use block.report_progress(dict) for occasional statistics that should not count as events.
 """
 import builtins
 import importlib.util
@@ -90,6 +91,13 @@ class Block:
         self.t1_s = t0_s + n / rate_hz
         self.analog, self.digital = list(analog), list(digital)
         self._cache = {}
+        self.progress = None
+
+    def report_progress(self, stats):
+        """One optional progress message for this piece, independent of triggers and stop requests."""
+        if not isinstance(stats, dict):
+            raise TypeError('hook progress must be a dict')
+        self.progress = _plain_dict(stats, 'progress')
 
     def codes(self, ch):
         """Raw ADC codes (uint8) of an analog channel."""

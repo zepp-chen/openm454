@@ -674,8 +674,11 @@ class _Writer(threading.Thread):
         if self.hook is not None and not self.hook.stop:   # after storing: data up to a hook error is kept
             from . import hook as hookmod
             n_s = nb * packet.BLOCK_SAMPLES
-            r = self.hook.call(hookmod.Block(out, t0_piece, n_s, self.rate, self.scale, self.an, self.dg))
+            block = hookmod.Block(out, t0_piece, n_s, self.rate, self.scale, self.an, self.dg)
+            r = self.hook.call(block)
             t_end = t0_piece + n_s / self.rate
+            if block.progress is not None and self.emit:
+                self.emit({'hook_progress': block.progress, 't_signal_s': round(t_end, 6)})
             lag = None if self.live_s is None else max(0.0, self.live_s() - t_end)
             if lag is not None:
                 self.hook.note_delay(lag)

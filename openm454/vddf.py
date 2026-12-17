@@ -12,6 +12,23 @@ from . import cli, vddf_hook
 from .paths import ROOT
 from .vddf_session import Session
 
+RATE = 10_000_000
+LABELS = {'direct': '直接触发', 'points': '连续点触发', 'duration': '持续时间触发'}
+
+
+def describe(mode, width, points):
+    count = vddf_hook.required_points(RATE, mode, width, points)
+    if count == 1:
+        return '1 个低样点即触发，可能捕获瞬时干扰'
+    return '需要连续 %s 个低样点，首尾跨度 %g µs' % (format(count, ','), (count - 1) / 10)
+
+
+def summary(stats):
+    n = stats['longest_points']
+    span = ('%.1f µs' % stats['longest_us']) if n > 1 else ('脉宽未知' if n else '—')
+    return '越限 {:,} 次     已过滤 {:,} 次     最长 {:,} 点（{}）'.format(
+        stats['crossings'], stats['short_pulses'], n, span)
+
 
 def log_args(folder, cal=False, duration='forever'):
     # 42.5 MB/s. 300 MB covers 5 s before the drop, up to 1 s qualification,
@@ -23,22 +40,28 @@ def log_args(folder, cal=False, duration='forever'):
             '--hook', vddf_hook.__file__] + (['--cal'] if cal else [])
 
 
-def record(folder, mv, us, cal, emit, plan=False, duration='forever', retries=3, cancel=None):
+def record(folder, mv, us, cal, emit, plan=False, duration='forever', retries=3, cancel=None,
+           mode='duration', points=2):
     """Only continuous runs may reopen. Each recording has its own hook and output."""
-    vddf_hook.Monitor(mv / 1000, us)
+    vddf_hook.Monitor(mv / 1000, us, mode=mode, points=points)
     if not 0 <= retries <= 10:
         raise ValueError('自动重试次数应为 0 至 10 的整数')
     if plan or not cli.is_forever(duration):
-        return _once(folder, mv, us, cal, emit, plan, duration)
+        return _once(folder, mv, us, cal, emit, plan, duration, mode=mode, points=points)
     session = Session(folder, retries, emit, cancel)
-    return session.run(lambda s: _once(folder, mv, us, cal, emit, plan, duration, s))
+    return session.run(lambda s: _once(folder, mv, us, cal, emit, plan, duration, s, mode, points))
 
 
-def _once(folder, mv, us, cal, emit, plan, duration, session=None):
+def _once(folder, mv, us, cal, emit, plan, duration, session=None, mode='duration', points=2):
     cmd = [sys.executable, '-m', 'openm454', *log_args(folder, cal, duration)]
     if plan:
         cmd.append('--plan')
-    env = dict(os.environ, PYTHONIOENCODING='utf-8', OPENM454_VDDF_MV=str(mv), OPENM454_VDDF_US=str(us))
+    count = vddf_hook.required_points(RATE, mode, us, points)
+    config = dict(threshold_mv=mv, low_us=us if mode == 'duration' else None, post_s=1,
+                  mode=mode, required_points=count)
+    env = dict(os.environ, PYTHONIOENCODING='utf-8', OPENM454_VDDF_MV=str(mv),
+               OPENM454_VDDF_US=str(us if mode == 'duration' else 10),
+               OPENM454_VDDF_MODE=mode, OPENM454_VDDF_POINTS=str(count))
     env.pop('OPENM454_VDDF_RETRY', None)
     if session and session.attempt:
         env['OPENM454_VDDF_RETRY'] = '1'
@@ -53,7 +76,7 @@ def _once(folder, mv, us, cal, emit, plan, duration, session=None):
                     Path(cli.STOP_REQUEST).touch()
             path = doc.get('files', {}).get('npz')
             if 'plan' in doc or path:
-                doc['vddf'] = dict(threshold_mv=mv, low_us=us, post_s=1)
+                doc['vddf'] = config.copy()
             if path:
                 sidecar = Path(path).with_suffix('.json')
                 try:
@@ -69,8 +92,8 @@ def panel(args):
     from tkinter import filedialog, messagebox, ttk
 
     root = tk.Tk()
-    root.title('OpenM454   ·   VDDF 掉电监测   /   断流恢复版')
-    root.minsize(640, 460)
+    root.title('OpenM454   ·   VDDF 掉电监测   /   R3 多模式触发')
+    root.minsize(680, 510)
     box = ttk.Frame(root, padding=22)
     box.pack(expand=True, fill='both')
     box.columnconfigure(1, weight=1)
@@ -80,43 +103,94 @@ def panel(args):
         row=1, column=0, columnspan=3, sticky='w', pady=(6, 15))
     mv, us, folder = [tk.StringVar(value=str(v)) for v in (args.mv, args.us, args.out)]
     fields = []
-    for row, (label, var) in enumerate([('电压阈值 (mV)', mv), ('持续时间 (µs)', us), ('波形目录', folder)], 2):
+    mode = tk.StringVar(value=args.mode)
+    points = tk.StringVar(value=str(args.points))
+    hint = tk.StringVar()
+    ttk.Label(box, text='触发方式').grid(row=2, column=0, sticky='w')
+    modes = ttk.Frame(box)
+    modes.grid(row=2, column=1, columnspan=2, sticky='w', pady=(0, 6))
+    for key, title in LABELS.items():
+        radio = ttk.Radiobutton(modes, text=title, variable=mode, value=key)
+        radio.pack(side='left', padx=(0, 18))
+        fields.append(radio)
+    for row, label, var in [(3, '电压阈值 (mV)', mv), (6, '波形目录', folder)]:
         ttk.Label(box, text=label).grid(row=row, column=0, sticky='w', padx=(0, 15))
         entry = ttk.Entry(box, textvariable=var)
         entry.grid(row=row, column=1, sticky='ew', pady=5)
         fields.append(entry)
 
+    qualifier = ttk.Label(box)
+    qualifier.grid(row=4, column=0, sticky='w', padx=(0, 15))
+    value = ttk.Entry(box)
+    value.grid(row=4, column=1, sticky='ew', pady=5)
+    fields.append(value)
+    ttk.Label(box, textvariable=hint, foreground='#006962').grid(
+        row=5, column=1, columnspan=2, sticky='w', pady=(0, 6))
+
+    def parameters():
+        kind = mode.get()
+        width = float(us.get()) if kind == 'duration' else 10
+        count = int(points.get()) if kind == 'points' else 2
+        return kind, width, count
+
+    def show_rule(*_):
+        try:
+            hint.set(describe(*parameters()))
+        except ValueError:
+            hint.set('请输入 1 至 10,000,000 的整数' if mode.get() == 'points' else '请输入 0.1 至 1,000,000 µs')
+
+    def select_mode(*_):
+        kind = mode.get()
+        if kind == 'direct':
+            qualifier.grid_remove()
+            value.grid_remove()
+        else:
+            qualifier.configure(text='连续点数' if kind == 'points' else '持续时间 (µs)')
+            value.configure(textvariable=points if kind == 'points' else us)
+            qualifier.grid()
+            value.grid()
+        show_rule()
+
+    mode.trace_add('write', select_mode)
+    for var in (points, us):
+        var.trace_add('write', show_rule)
+    select_mode()
+
     def choose():
         folder.set(filedialog.askdirectory(parent=root) or folder.get())
 
     browse = ttk.Button(box, text='浏览', command=choose)
-    browse.grid(row=4, column=2, padx=(10, 0))
+    browse.grid(row=6, column=2, padx=(10, 0))
     fields.append(browse)
     retries = tk.StringVar(value=str(args.retries if cli.is_forever(args.duration) else 0))
-    ttk.Label(box, text='STALL 自动重试次数').grid(row=5, column=0, sticky='w')
+    ttk.Label(box, text='STALL 自动重试次数').grid(row=7, column=0, sticky='w')
     retry_box = ttk.Spinbox(box, from_=0, to=10, width=5, textvariable=retries, state='readonly')
-    retry_box.grid(row=5, column=1, sticky='w', pady=5)
+    retry_box.grid(row=7, column=1, sticky='w', pady=5)
     if cli.is_forever(args.duration):
         fields.append(retry_box)
     else:
         retry_box.configure(state='disabled')
-    ttk.Label(box, text='0 关闭重试，恢复期间有采集空窗').grid(row=5, column=1, columnspan=2, padx=(84, 0), sticky='w')
+    ttk.Label(box, text='0 关闭重试，恢复期间有采集空窗').grid(row=7, column=1, columnspan=2, padx=(84, 0), sticky='w')
     status = tk.StringVar(value='就绪   ·   先等电压正常，确认跌落后再采 1 秒')
     reading = tk.StringVar(value='VDDF   —')
     history = tk.StringVar(value='已恢复 0 次')
+    counters = tk.StringVar(value='本段统计   —')
+    ttk.Separator(box).grid(row=8, column=0, columnspan=3, sticky='ew', pady=(12, 4))
     ttk.Label(box, textvariable=reading, font=('Microsoft YaHei UI', 12)).grid(
-        row=6, column=0, columnspan=3, sticky='w', pady=(12, 4))
-    ttk.Label(box, textvariable=history, wraplength=580).grid(row=7, column=0, columnspan=3, sticky='w')
-    ttk.Label(box, textvariable=status, wraplength=580).grid(row=8, column=0, columnspan=3, sticky='w', pady=5)
+        row=9, column=0, columnspan=3, sticky='w', pady=(6, 4))
+    ttk.Label(box, textvariable=counters, foreground='#006962', wraplength=620,
+              font=('Microsoft YaHei UI', 11, 'bold')).grid(row=10, column=0, columnspan=3, sticky='w', pady=4)
+    ttk.Label(box, textvariable=history, wraplength=620).grid(row=11, column=0, columnspan=3, sticky='w')
+    ttk.Label(box, textvariable=status, wraplength=620).grid(row=12, column=0, columnspan=3, sticky='w', pady=5)
     actions = ttk.Frame(box)
-    actions.grid(row=9, column=0, columnspan=3, sticky='w', pady=12)
+    actions.grid(row=13, column=0, columnspan=3, sticky='w', pady=12)
     messages = queue.Queue()
     cancel = threading.Event()
     active = False
 
     def worker(params):
         try:
-            folder_path, threshold, width, cal, retry_limit = params
+            folder_path, threshold, width, cal, retry_limit, kind, count = params
             completed = False
 
             def publish(doc):
@@ -127,7 +201,7 @@ def panel(args):
                 messages.put(doc)
 
             code = record(folder_path, threshold, width, cal, publish, duration=args.duration,
-                          retries=retry_limit, cancel=cancel)
+                          retries=retry_limit, cancel=cancel, mode=kind, points=count)
             if not completed and not cancel.is_set():
                 messages.put({'error': {'message': '采集已结束，未收到波形文件。请检查设备连接和保存目录。'}})
             messages.put({'exit': code})
@@ -136,9 +210,10 @@ def panel(args):
 
     def start():
         try:
-            params = (Path(folder.get()).expanduser().resolve(), float(mv.get()), float(us.get()), args.cal,
-                      int(retries.get()))
-            vddf_hook.Monitor(params[1] / 1000, params[2])
+            kind, width, count = parameters()
+            params = (Path(folder.get()).expanduser().resolve(), float(mv.get()), width, args.cal,
+                      int(retries.get()), kind, count)
+            vddf_hook.Monitor(params[1] / 1000, width, mode=kind, points=count)
             if not folder.get().strip():
                 raise ValueError('请输入保存目录')
         except (ValueError, OSError) as exc:
@@ -148,6 +223,7 @@ def panel(args):
             widget.configure(state='disabled')
         cancel.clear()
         history.set('已恢复 0 次')
+        counters.set('本段统计   —')
         status.set('正在连接 M454…')
         reading.set('VDDF   —')
         threading.Thread(target=worker, args=(params,), daemon=True).start()
@@ -190,13 +266,20 @@ def panel(args):
                     history.set('日志写入失败，重试已关闭  ' + row['journal_error'])
             if msg.get('started'):
                 active = True
+                counters.set('本段统计   —')
                 if not cancel.is_set():
-                    status.set('采集中   ·   等待 A2 正常后持续低于门限')
+                    status.set('采集中   ·   等待 A2 先达到门限')
                     end.configure(state='normal')
             if 'A2' in msg:
                 a = msg['A2']
                 reading.set('%.1f s     均值 %.3f V     最低 %.3f V     最高 %.3f V' %
                             (msg['t_signal_s'], a['vmean_v'], a['vmin_v'], a['vmax_v']))
+            stats = msg.get('hook_progress') or (msg.get('hook') or {}).get('result') or {}
+            if 'crossings' in stats:
+                counters.set('本段   ' + summary(stats))
+                if 'hook_progress' in msg and not stats.get('confirmed') and not cancel.is_set():
+                    status.set('采集中   ·   已就绪，等待 A2 下跌' if stats['armed']
+                               else '采集中   ·   A2 仍低于门限，暂未就绪')
             if 'event' in msg:
                 status.set('已确认低压，起点 %.7f s，正在保留后续波形…' % msg['event']['fall_s'])
             path = msg.get('files', {}).get('npz')
@@ -249,6 +332,8 @@ def main():
     mode.add_argument('--run', action='store_true', help='record in the terminal instead of opening the panel')
     mode.add_argument('--plan', action='store_true', help='check settings without opening USB')
     parser.add_argument('--mv', type=float, default=580, help='A2 threshold in mV')
+    parser.add_argument('--mode', choices=vddf_hook.MODES, default='duration', help='A2 trigger rule')
+    parser.add_argument('--points', type=int, default=2, help='consecutive low samples in points mode')
     parser.add_argument('--us', type=float, default=10, help='minimum continuous low span in microseconds')
     parser.add_argument('--duration', default='forever', help='optional limit for a trial, e.g. 3s')
     parser.add_argument('--retries', type=int, choices=range(11), default=3,
@@ -260,7 +345,7 @@ def main():
         try:
             return record(args.out, args.mv, args.us, args.cal,
                           lambda doc: print(json.dumps(doc), flush=True), plan=args.plan, duration=args.duration,
-                          retries=args.retries)
+                          retries=args.retries, mode=args.mode, points=args.points)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
     panel(args)
