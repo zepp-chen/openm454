@@ -2,6 +2,9 @@
 
 English | [简体中文](https://github.com/FrostFlops/openm454/blob/main/README.zh-CN.md)
 
+**Watch power monitor** · Run `python -m openm454.vddf` for the Chinese desktop panel or
+`python -m openm454.vddf --plan` for an offline check. See the [VDDF recording guide](docs/VDDF.md).
+
 [![CI](https://github.com/FrostFlops/openm454/actions/workflows/ci.yml/badge.svg)](https://github.com/FrostFlops/openm454/actions/workflows/ci.yml)
 
 An open driver, command-line interface and MCP server for the **DreamSourceLab DSCope M454** USB mixed-signal

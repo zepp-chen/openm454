@@ -2,6 +2,8 @@
 
 [English](README.md) | 简体中文
 
+**手表电源监测** · 运行 `python -m openm454.vddf` 打开中文窗口，设置 A2 的低压阈值和持续时间。详见[接线、试采和结果说明](docs/VDDF.md)。
+
 [![CI](https://github.com/FrostFlops/openm454/actions/workflows/ci.yml/badge.svg)](https://github.com/FrostFlops/openm454/actions/workflows/ci.yml)
 
 这是 **DreamSourceLab DSCope M454** USB 混合信号示波器(4 路模拟通道最高 400 MSa/s,8 路数字通道,内置 0-3 V 信号发生器)的开源驱动、命令行界面和 MCP 服务器。它的目标是让 AI 智能体(Claude Code 或任意 MCP 客户端)无需厂商图形界面,就能自己采集并分析真实信号。
