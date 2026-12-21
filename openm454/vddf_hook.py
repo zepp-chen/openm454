@@ -25,7 +25,8 @@ def required_points(rate, mode, low_us, points):
 class Monitor:
     """Latch the first qualified fall. Times are sample indices, never host time."""
 
-    def __init__(self, level_v, low_us, post_s=1.0, *, mode='duration', points=2, rate=10_000_000):
+    def __init__(self, level_v, low_us, post_s=1.0, *, mode='duration', points=2, rate=10_000_000, channel='A2'):
+        self.channel = channel
         if not (0 < level_v < 2.4 and 0 <= post_s <= 10):
             raise ValueError('电压阈值须大于 0 且小于 2400 mV，触发后时长须在 0 至 10 秒之间')
         required_points(rate, mode, low_us, points)
@@ -38,11 +39,16 @@ class Monitor:
 
     def setup(self, info):
         self.rate = info['rate_hz']
-        scale = info['scale']['A2']
-        volts = (np.arange(256) - scale['zero_code']) * scale['volts_per_code'] * scale['probe']
-        self.low = volts < self.level_v
-        if not self.low.any() or self.low.all():
-            raise ValueError('VDDF threshold outside the A2 input range')
+        if self.channel == 'D2':
+            # Comparator has already quantized VDDC. Do not apply an analog
+            # voltage conversion or read A2 (VDDRF) for digital qualification.
+            self.low = np.array([True, False])
+        else:
+            scale = info['scale'][self.channel]
+            volts = (np.arange(256) - scale['zero_code']) * scale['volts_per_code'] * scale['probe']
+            self.low = volts < self.level_v
+            if not self.low.any() or self.low.all():
+                raise ValueError('VDDF threshold outside the A2 input range')
         self.intervals = required_points(self.rate, self.mode, self.low_us, self.points) - 1
         self.post = math.ceil(Decimal(str(self.rate)) * Decimal(str(self.post_s)))
         self.next_report = self.rate
@@ -52,7 +58,7 @@ class Monitor:
         self.seen += block.n
         if self.fall is not None:
             if self.extending:
-                low = self.low[block.codes('A2')]
+                low = self.low[block.codes(self.channel)]
                 self.extending = bool(low.all())
                 end = self.seen if self.extending else start + int(low.argmin())
                 self.longest = max(self.longest, end - self.fall)
@@ -60,7 +66,7 @@ class Monitor:
                 return dict(self.event(), stop=True)
             return None
 
-        low = self.low[block.codes('A2')]
+        low = self.low[block.codes(self.channel)]
         if not self.armed:
             # Do not report an unplugged or already powered-down watch at startup.
             if low.all():
@@ -98,7 +104,7 @@ class Monitor:
         return dict(self.event(), stop=self.seen > self.stop_at)
 
     def event(self):
-        return dict(channel='A2', threshold_v=self.level_v, low_us=self.low_us, mode=self.mode,
+        return dict(channel=self.channel, threshold_v=self.level_v, low_us=self.low_us, mode=self.mode,
                     required_points=self.intervals + 1,
                     fall_sample=self.fall, fall_s=self.fall / self.rate,
                     confirmed_sample=self.fall + self.intervals, short_pulses=self.short)

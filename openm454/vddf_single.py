@@ -1,4 +1,4 @@
-"""M454 buffered single shots: hardware falling edge, then host-side VDDF qualification."""
+"""M454 buffered single shots: hardware falling edge, then host-side low-level qualification."""
 from datetime import datetime
 import json
 from pathlib import Path
@@ -14,7 +14,10 @@ from .vddf_profile import DEFAULT_CHANNELS
 
 
 class Single:
-    hz = 100_000_000
+    key = 'vddf'
+    source = 'A2'
+    analog_hz = hz = 100_000_000
+    digital_hz = 200_000_000
     channels = DEFAULT_CHANNELS
     position = 70
     # At 100M analog / 200M digital one MSO block contains 64 analog samples.
@@ -38,6 +41,28 @@ class Single:
                         sensitivity=0, timeout=float('inf'), cal=cal)
 
 
+class VddcSingle(Single):
+    key = 'vddc'
+    source = 'D2'
+    digital_hz = hz = 400_000_000
+    max_tail_trim = 256  # 64 analog samples per block at a 4:1 ratio
+    signals = dict(A0='SIMOBUCK_SW', A1='VDDC_LV', A2='VDDRF', A3='VDDS', D2='VDDC')
+    channels = ','.join(signals)
+
+    def __init__(self, unit='未指定'):
+        self.unit = unit
+
+    def settings(self, mv, cal):
+        # The shared digital comparator sets the voltage. Disable the driver's
+        # inner edge retries so the whole frame is examined before rearming.
+        return Settings(analog=['A0', 'A1', 'A2', 'A3'], digital=[self.source],
+                        vdiv=dict(A0=1, A1=.5, A2=.5, A3=.5), offset=dict(A0=1, A1=.5, A2=.5, A3=.5),
+                        bw20=['A0'], probe=dict(A0=10, A1=1, A2=1, A3=1), threshold=mv / 1000,
+                        duration=1, rate=self.analog_hz, trig_source=self.source, trig_edge='fall',
+                        trig_mode='normal', trig_pos=self.position, trig_retries=0,
+                        sensitivity=0, timeout=float('inf'), cal=cal)
+
+
 class _Slice:
     def __init__(self, samples):
         self.samples = samples
@@ -47,12 +72,17 @@ class _Slice:
         return self.samples
 
 
-def qualify(cap, mv, mode, us, points, *, geometry=None):
+def qualify(cap, mv, mode, us, points, *, geometry=None, profile=Single()):
     """Search the whole frame, including later falls after a short hardware trigger."""
-    rate = cap.meta['analog_rate_hz']
-    monitor = vddf_hook.Monitor(mv / 1000, us, 0, mode=mode, points=points, rate=rate)
-    monitor.setup({'rate_hz': rate, 'scale': cap.meta['channels']})
-    codes = cap.analog['A2']
+    ch = profile.source
+    digital = ch.startswith('D')
+    domain = 'digital' if digital else 'analog'
+    rate = cap.rate(ch)
+    codes = (cap.digital if digital else cap.analog)[ch]
+    if rate != profile.hz or not len(codes):
+        raise ValueError('触发通道采样率或长度异常，请检查采集配置')
+    monitor = vddf_hook.Monitor(mv / 1000, us, 0, mode=mode, points=points, rate=rate, channel=ch)
+    monitor.setup({'rate_hz': rate, 'scale': cap.meta.get('channels')})
     for start in range(0, len(codes), 1_000_000):
         monitor.process(_Slice(codes[start:start + 1_000_000]))
         if monitor.fall is not None and not monitor.extending:
@@ -60,7 +90,7 @@ def qualify(cap, mv, mode, us, points, *, geometry=None):
     result = monitor.finish({})
     if result['confirmed']:
         event = result['event']
-        event['relative_to_trigger_s'] = cap.t0('A2') + event['fall_s']
+        event['relative_to_trigger_s'] = cap.t0(ch) + event['fall_s']
         return 'confirmed', result
     if monitor.tail or not result['armed']:
         result['review_reason'] = 'low_at_end' if monitor.tail else 'never_high'
@@ -68,12 +98,12 @@ def qualify(cap, mv, mode, us, points, *, geometry=None):
     if geometry is not None:
         # Trigger alignment can trim the end even when all USB bytes arrived.
         # Never infer a recovery from missing samples or extrapolate the trace.
-        trigger = round(-cap.t0('A2') * rate)
-        trim = geometry['analog_depth'] - len(codes)
+        trigger = round(-cap.t0(ch) * rate)
+        trim = geometry[domain + '_depth'] - len(codes)
         result['tail_trim_samples'] = trim
         if trigger != geometry['sample_index'] or trigger <= 0:
             result['review_reason'] = 'trigger_position'
-        elif not 0 <= trim <= Single.max_tail_trim or len(codes) - trigger < result['required_points']:
+        elif not 0 <= trim <= profile.max_tail_trim or len(codes) - trigger < result['required_points']:
             result['review_reason'] = 'short_record'
         elif monitor.low[codes[:trigger].max()]:
             result['review_reason'] = 'no_high_before_trigger'
@@ -82,16 +112,16 @@ def qualify(cap, mv, mode, us, points, *, geometry=None):
     return 'rejected', result
 
 
-def _save(cap, folder, cfg, result, reason, rejected, journal):
-    base = Path(new_path(str(folder), 'vddf_single'))
+def _save(cap, folder, cfg, result, reason, rejected, journal, key):
+    base = Path(new_path(str(folder), key + '_single'))
     path = base.with_suffix('.npz')
     acq = dict(cap.meta['acq'], stop_reason=reason)
-    cap.meta['vddf'] = cfg
-    cap.meta['vddf_result'] = result
+    cap.meta[key] = cfg
+    cap.meta[key + '_result'] = result
     tmp = base.with_suffix('.partial.npz')
     cap.save(str(tmp))
     tmp.replace(path)
-    doc = dict(ok=True, cmd='vddf_single', acq=acq, vddf=cfg, hook=dict(result=result),
+    doc = dict(ok=True, cmd=key + '_single', acq=acq, **{key: cfg}, hook=dict(result=result),
                applied=cap.meta['applied'], files=dict(npz=str(path), kept_s=acq['duration_s'], t0_s=0),
                single=dict(filtered_frames=rejected, journal=journal.name, disposition=reason))
     try:
@@ -101,28 +131,33 @@ def _save(cap, folder, cfg, result, reason, rejected, journal):
     return doc
 
 
-def run(folder, mv, us, cal, emit, *, mode, points, plan=False, cancel=None, timeout=None):
-    profile = Single()
+def run(folder, mv, us, cal, emit, *, mode, points, plan=False, cancel=None, timeout=None,
+        profile=Single()):
+    key = profile.key
     count = profile.validate(mv, mode, us, points)
     st = profile.settings(mv, cal)
     cfg = dict(acquisition='single', threshold_mv=mv, low_us=us if mode == 'duration' else None,
                mode=mode, required_points=count, rate_hz=profile.hz, channels=profile.channels.split(','),
                position_pct=profile.position, post_s=.3)
+    if isinstance(profile, VddcSingle):
+        cfg.update(unit=profile.unit, source=profile.source, signals=profile.signals, analog_rate_hz=profile.analog_hz)
     scope = Scope()
     geometry = scope.plan(st)['geometry']
-    if (geometry['analog_rate'] != profile.hz or geometry['digital_rate'] != 200_000_000
-            or geometry['analog_depth'] != profile.hz or geometry['digital_depth'] != 200_000_000
+    if (geometry['analog_rate'] != profile.analog_hz or geometry['digital_rate'] != profile.digital_hz
+            or geometry['analog_depth'] != profile.analog_hz or geometry['digital_depth'] != profile.digital_hz
+            or geometry['trig_domain'] != ('digital' if profile.source.startswith('D') else 'analog')
+            or geometry['sample_index'] != profile.hz * profile.position // 100
             or geometry['loop'] or geometry['roll']):
         raise ValueError('驱动没有生成预期的 100M 单次采集方案')
     if plan:
-        emit(dict(ok=True, cmd='vddf_single', plan=geometry, vddf=cfg))
+        emit(dict(ok=True, cmd=key + '_single', plan=geometry, **{key: cfg}))
         return 0
     cancel = cancel or threading.Event()
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(folder).free < 600_000_000:
         raise ValueError('单次模式需至少 600 MB 可用磁盘空间')
-    journal = Path(new_path(str(folder), 'vddf_single') + '.jsonl')
+    journal = Path(new_path(str(folder), key + '_single') + '.jsonl')
     rejected = 0
     deadline = time.monotonic() + timeout if timeout is not None else None
     read_at = None
@@ -171,7 +206,7 @@ def run(folder, mv, us, cal, emit, *, mode, points, plan=False, cancel=None, tim
             acq = cap.meta['acq']
             if not (acq['triggered'] and acq['complete']):
                 raise ValueError('单次帧未触发或不完整，已停止，请检查仪器连接')
-            reason, result = qualify(cap, mv, mode, us, points, geometry=geometry)
+            reason, result = qualify(cap, mv, mode, us, points, geometry=geometry, profile=profile)
             if reason == 'rejected' and not cancel.is_set():
                 rejected += 1
                 report('rearm', short_pulses=result['short_pulses'], longest_us=result['longest_us'],
@@ -181,7 +216,7 @@ def run(folder, mv, us, cal, emit, *, mode, points, plan=False, cancel=None, tim
             if reason == 'rejected':
                 reason = 'cancelled_frame'
             report('saving', disposition=reason)
-            doc = _save(cap, folder, cfg, result, reason, rejected, journal)
+            doc = _save(cap, folder, cfg, result, reason, rejected, journal, key)
             emit(doc)
             report('finished', disposition=reason, path=doc['files']['npz'])
             return 0
