@@ -65,7 +65,9 @@ def test_cross_block():
     assert stats['event']['confirmed_sample'] == 1_039_999
 
 
-def test_d2_rearm_and_metadata(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('profile_type', [shot.VddcSingle, shot.VddfD2Single])
+def test_d2_rearm_and_metadata(tmp_path, monkeypatch, capsys, profile_type):
+    profile = profile_type('#92')
     seq = iter([trace([1]*10+[0]+[1]*50000), trace([1]*10+[0]*40001)])
     monkeypatch.setattr(Scope, 'open', lambda self: self)
     monkeypatch.setattr(Scope, 'capture', lambda self, st, **kw: next(seq))
@@ -77,17 +79,20 @@ def test_d2_rearm_and_metadata(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(shot, 'qualify', shortened)
     rows = []
-    shot.run(tmp_path, 400, 100, False, rows.append, mode='duration', points=2,
-             profile=shot.VddcSingle('#92'))
+    shot.run(tmp_path, profile.default_mv, 100, False, rows.append, mode='duration', points=2,
+             profile=profile)
     assert rows[-1]['shot']['filtered_frames'] == 1
-    path, = tmp_path.glob('*_vddc_single.npz')
+    path, = tmp_path.glob(f'*_{profile.key}_single.npz')
     meta = load_capture(path).meta
     doc = json.loads(path.with_suffix('.json').read_text())
     assert 'vddf' not in meta and 'vddf' not in doc
-    assert doc['vddc'] == meta['vddc'] and meta['vddc']['unit'] == '#92'
+    assert doc[profile.key] == meta[profile.key] and meta[profile.key]['unit'] == '#92'
+    assert doc[profile.key]['signals']['D2'] == profile.rail
+    assert doc[profile.key]['threshold_mv'] == profile.default_mv
     assert doc['hook']['result']['event']['channel'] == 'D2'
     vddc.review(meta)
-    assert '已确认 D2' in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert '已确认 D2' in output and f'D2 {profile.rail} 下降沿' in output
 
 
 @pytest.mark.parametrize('bits,text', [([0]*8, '全低'), ([1]*8, '全高'), ([1,0]*4, '跳变')])
@@ -101,3 +106,16 @@ def test_level_probe(monkeypatch, bits, text):
 
     monkeypatch.setattr(Scope, 'capture', read)
     assert text in vddc.check_level(400)
+
+
+def test_vddf_d2_settings():
+    p = shot.VddfD2Single('#70')
+    assert p.default_mv == 580 and p.validate(p.default_mv, 'duration', 100, 2) == 40001
+    assert p.config_name != vddc.CONFIG.name and p.output_dir != vddc.DEFAULT_OUT.name
+    assert p.signals == dict(shot.VddcSingle().signals, D2='VDDF')
+    st = p.settings(p.default_mv, False)
+    hal = Scope().plan(st)['hal']
+    assert st.trig_source == 'D2' and st.trig_edge == 'fall' and st.digital == ['D2']
+    assert hal['threshold_uv'] == 580000 and hal['trigger']['ch_index'] == 2
+    assert hal['trigger']['ch_type'] == 0
+    assert st.probe == dict(A0=10, A1=1, A2=1, A3=1)

@@ -1,4 +1,4 @@
-"""Independent D2 VDDC single-shot monitor for the SIMOBUCK bench."""
+"""Independent D2 power rail single-shot monitor for the SIMOBUCK bench."""
 import json
 import os
 from pathlib import Path
@@ -13,9 +13,9 @@ DEFAULT_OUT = Path(ROOT) / 'captures' / 'VDDC'
 UNITS = ('未指定', '#70', '#92')
 
 
-def check_level(mv):
+def check_level(mv, profile_type=shot.VddcSingle):
     """One short forced acquisition, with the same comparator threshold as the shot."""
-    profile = shot.VddcSingle()
+    profile = profile_type()
     profile.validate(mv, 'duration', 100, 2)
     st = profile.settings(mv, False)
     st.duration, st.trig_mode, st.timeout = .01, 'force', 3
@@ -34,11 +34,13 @@ def check_level(mv):
 
 def review(meta):
     """Report the recorded digital decision, even if the JSON sidecar was moved."""
-    cfg = meta['vddc']
-    stats = meta['vddc_result']
+    key = 'vddf_d2' if 'vddf_d2' in meta else 'vddc'
+    cfg = meta[key]
+    rail = cfg['signals']['D2']
+    stats = meta[key + '_result']
     print('机器', cfg['unit'], '  '.join(f'{ch} {name}' for ch, name in cfg['signals'].items()))
     print(f"模拟 {meta['analog_rate_hz']/1e6:g} MSa/s，D2 {meta['digital_rate_hz']/1e6:g} MSa/s")
-    print(f"D2 VDDC 下降沿，数字门限设定 {cfg['threshold_mv']:g} mV，连续低电平要求 "
+    print(f"D2 {rail} 下降沿，数字门限设定 {cfg['threshold_mv']:g} mV，连续低电平要求 "
           f"{cfg['low_us']:g} µs（{cfg['required_points']:,} 点）")
     print('过滤短脉冲', stats['short_pulses'], '次，最长低电平', stats['longest_points'], '点')
     hit = stats.get('event')
@@ -46,33 +48,36 @@ def review(meta):
         print(f"已确认 D2 持续低电平，起点相对硬件触发 {hit['relative_to_trigger_s']*1e6:+.4f} µs")
     else:
         print('未确认持续低电平', stats.get('review_reason', ''))
-    print('D2 只记录逻辑电平，无法还原 VDDC 电压。A2 是 VDDRF。')
+    print(f'D2 只记录逻辑电平，无法还原 {rail} 电压。A2 是 VDDRF。')
 
 
-def main():
+def main(profile_type=shot.VddcSingle):
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
 
+    rail = profile_type.rail
+    config = Path(ROOT) / 'state' / profile_type.config_name
+    default_out = Path(ROOT) / 'captures' / profile_type.output_dir
     root = tk.Tk()
-    root.title('OpenM454  ·  R6    /    VDDC 数字触发')
+    root.title(f'OpenM454  ·  R6.1    /    {rail} 数字触发')
     box = ttk.Frame(root, padding=18)
     box.pack(fill='both', expand=True)
     box.columnconfigure(1, weight=1)
     init = {}
     notice = '先关闭 DSWave 和其他采集程序。手表开机后先检查 D2 电平。'
-    if CONFIG.exists():
+    if config.exists():
         try:
-            saved = json.loads(CONFIG.read_text(encoding='utf8'))
+            saved = json.loads(config.read_text(encoding='utf8'))
             if not isinstance(saved, dict) or saved.get('unit') not in UNITS:
                 raise ValueError
-            shot.VddcSingle().validate(float(saved['mv']), 'duration', float(saved['us']), 2)
+            profile_type().validate(float(saved['mv']), 'duration', float(saved['us']), 2)
             init = saved
         except (OSError, ValueError, KeyError, TypeError):
             notice = '配置读取失败，已恢复默认参数。请核对接线和数字门限。'
     unit = tk.StringVar(value=init.get('unit', UNITS[0]))
-    mv = tk.StringVar(value=init.get('mv', 400))
+    mv = tk.StringVar(value=init.get('mv', profile_type.default_mv))
     us = tk.StringVar(value=init.get('us', 100))
-    folder = tk.StringVar(value=init.get('out') or str(DEFAULT_OUT))
+    folder = tk.StringVar(value=init.get('out') or str(default_out))
     rule, status, last = tk.StringVar(), tk.StringVar(value=notice), tk.StringVar()
     events, cancel = queue.Queue(), threading.Event()
     busy = False
@@ -81,7 +86,7 @@ def main():
         opts = {'text': text} if isinstance(text, str) else {'textvariable': text}
         ttk.Label(box, **opts, **kw).grid(row=row, column=0, columnspan=3, sticky='w', pady=4)
 
-    line(0, 'D2   VDDC     /     硬件单次下降沿', font=('Microsoft YaHei UI', 15, 'bold'))
+    line(0, f'D2   {rail}     /     硬件单次下降沿', font=('Microsoft YaHei UI', 15, 'bold'))
     line(1, 'A0  SIMOBUCK_SW ×10 · 20 MHz      A1  VDDC_LV      A2  VDDRF      A3  VDDS')
     line(2, 'A1–A3 ×1 全带宽    ·    模拟各 100 MSa/s    ·    仅 D2 数字 400 MSa/s')
     line(3, '触发前 700 ms / 后 300 ms    ·    约 450 MB    ·    重新布防期间有采集空窗', foreground='#855020')
@@ -102,7 +107,7 @@ def main():
     pick = ttk.Button(box, text='浏览', command=browse)
     pick.grid(row=7, column=2, padx=(10, 0))
     line(8, rule, foreground='#006962')
-    line(9, 'D2 只记录高低电平。400 mV 为试测起点，须核对正常运行及休眠电平。')
+    line(9, f'D2 只接 {rail}，默认门限 {profile_type.default_mv} mV。若全低，请先核对飞线电压和数字地。')
     ttk.Separator(box).grid(row=10, columnspan=3, sticky='ew', pady=10)
     line(11, last, foreground='#006962', wraplength=590)
     line(12, status, wraplength=590)
@@ -111,7 +116,7 @@ def main():
 
     def params():
         threshold, width = float(mv.get()), float(us.get())
-        n = shot.VddcSingle().validate(threshold, 'duration', width, 2)
+        n = profile_type().validate(threshold, 'duration', width, 2)
         if not folder.get().strip():
             raise ValueError('请指定波形根目录')
         return threshold, width, unit.get(), Path(folder.get().strip()).resolve(), n
@@ -126,10 +131,10 @@ def main():
     def worker(check, threshold, width, watch, path):
         try:
             if check:
-                events.put({'text': check_level(threshold)})
+                events.put({'text': check_level(threshold, profile_type)})
             else:
                 shot.run(path / watch, threshold, width, False, events.put, mode='duration',
-                         points=2, cancel=cancel, profile=shot.VddcSingle(watch))
+                         points=2, cancel=cancel, profile=profile_type(watch))
         except Exception as exc:
             events.put({'text': '操作失败，已停止。' + str(exc)})
         finally:
@@ -149,13 +154,13 @@ def main():
             threshold, width, watch, path, _ = params()
             if action == 'save':
                 d = dict(unit=watch, mv=threshold, us=width)
-                if path != DEFAULT_OUT.resolve():
+                if path != default_out.resolve():
                     d['out'] = str(path)
-                CONFIG.parent.mkdir(parents=True, exist_ok=True)
-                tmp = CONFIG.with_suffix(f'.{os.getpid()}.tmp')
+                config.parent.mkdir(parents=True, exist_ok=True)
+                tmp = config.with_suffix(f'.{os.getpid()}.tmp')
                 tmp.write_text(json.dumps(d, ensure_ascii=False), encoding='utf8')
-                tmp.replace(CONFIG)
-                status.set('已保存独立的 VDDC 设置。')
+                tmp.replace(config)
+                status.set(f'已保存独立的 {rail} 设置。')
                 return
         except (OSError, ValueError) as exc:
             messagebox.showerror('参数无效', str(exc))

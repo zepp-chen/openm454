@@ -40,7 +40,7 @@ class Monitor:
     def setup(self, info):
         self.rate = info['rate_hz']
         if self.channel == 'D2':
-            # Comparator has already quantized VDDC. Do not apply an analog
+            # Comparator has already quantized the D2 rail. Do not apply an analog
             # voltage conversion or read A2 (VDDRF) for digital qualification.
             self.low = np.array([True, False])
         else:

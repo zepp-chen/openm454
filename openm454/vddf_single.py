@@ -41,13 +41,16 @@ class Single:
                         sensitivity=0, timeout=float('inf'), cal=cal)
 
 
-class VddcSingle(Single):
-    key = 'vddc'
+class DigitalSingle(Single):
     source = 'D2'
     digital_hz = hz = 400_000_000
     max_tail_trim = 256  # 64 analog samples per block at a 4:1 ratio
-    signals = dict(A0='SIMOBUCK_SW', A1='VDDC_LV', A2='VDDRF', A3='VDDS', D2='VDDC')
-    channels = ','.join(signals)
+    analog_signals = dict(A0='SIMOBUCK_SW', A1='VDDC_LV', A2='VDDRF', A3='VDDS')
+    channels = ','.join([*analog_signals, source])
+
+    @property
+    def signals(self):
+        return dict(self.analog_signals, D2=self.rail)
 
     def __init__(self, unit='未指定'):
         self.unit = unit
@@ -61,6 +64,22 @@ class VddcSingle(Single):
                         duration=1, rate=self.analog_hz, trig_source=self.source, trig_edge='fall',
                         trig_mode='normal', trig_pos=self.position, trig_retries=0,
                         sensitivity=0, timeout=float('inf'), cal=cal)
+
+
+class VddcSingle(DigitalSingle):
+    key = 'vddc'
+    rail = 'VDDC'
+    default_mv = 400
+    config_name = 'vddc_d2.json'
+    output_dir = 'VDDC'
+
+
+class VddfD2Single(DigitalSingle):
+    key = 'vddf_d2'
+    rail = 'VDDF'
+    default_mv = 580
+    config_name = 'vddf_d2.json'
+    output_dir = 'VDDF_D2'
 
 
 class _Slice:
@@ -139,7 +158,7 @@ def run(folder, mv, us, cal, emit, *, mode, points, plan=False, cancel=None, tim
     cfg = dict(acquisition='single', threshold_mv=mv, low_us=us if mode == 'duration' else None,
                mode=mode, required_points=count, rate_hz=profile.hz, channels=profile.channels.split(','),
                position_pct=profile.position, post_s=.3)
-    if isinstance(profile, VddcSingle):
+    if isinstance(profile, DigitalSingle):
         cfg.update(unit=profile.unit, source=profile.source, signals=profile.signals, analog_rate_hz=profile.analog_hz)
     scope = Scope()
     geometry = scope.plan(st)['geometry']
