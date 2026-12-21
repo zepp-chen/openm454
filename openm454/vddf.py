@@ -8,12 +8,14 @@ import subprocess
 import sys
 import threading
 
-from . import cli, vddf_hook
+from . import cli, vddf_hook, vddf_single
+from .errors import DscopeError
+from .units import si
 from .paths import ROOT
 from .vddf_profile import ANALOG, BUFFERS, DEFAULT_CHANNELS, DIGITAL, Profile, RATES
 from .vddf_session import Session
 
-CONFIG = Path(ROOT) / 'state' / 'vddf_r4.json'
+CONFIG = Path(ROOT) / 'state' / 'vddf_r5.json'
 LABELS = {'direct': '直接触发', 'points': '连续点触发', 'duration': '持续时间触发'}
 
 
@@ -49,12 +51,15 @@ def restore(args):
         d = json.loads(CONFIG.read_text(encoding='utf8'))
         profile = Profile(int(d['msa']), int(d['ram_mb']), str(d['channels']), float(d['post_s']))
         mv, width, count = float(d['mv']), float(d['us']), int(d['points'])
-        profile.validate(mv, d['mode'], width, count)
+        single = d.get('single') is True
+        (vddf_single.Single() if single else profile).validate(mv, d['mode'], width, count)
         retry = int(d['retries'])
         if not 0 <= retry <= 10:
             raise ValueError('重试次数无效')
         out = Path(d['out']) if d.get('out') else args.out
         vars(args).update(vars(profile), mv=mv, us=width, points=count, mode=d['mode'], retries=retry, out=out)
+        if 'single' in d:
+            args.single = single
         return '已加载配置'
     except (ValueError, KeyError, OSError, TypeError, OverflowError):
         return '已保存的配置无效，使用启动参数'
@@ -63,6 +68,12 @@ def restore(args):
 def record(folder, mv, us, cal, emit, plan=False, duration='forever', retries=3, cancel=None,
            mode='duration', points=2, profile=Profile()):
     """Only continuous runs may reopen. Each recording has its own hook and output."""
+    if isinstance(profile, vddf_single.Single):
+        timeout = None if cli.is_forever(duration) else si(duration, 's', '--duration')
+        if timeout is not None and timeout <= 0:
+            raise ValueError('等待超时必须大于零')
+        return vddf_single.run(folder, mv, us, cal, emit, mode=mode, points=points, plan=plan,
+                               cancel=cancel, timeout=timeout)
     profile.validate(mv, mode, us, points)
     if not 0 <= retries <= 10:
         raise ValueError('自动重试次数应为 0 至 10 的整数')
@@ -114,21 +125,35 @@ def panel(args):
     from tkinter import filedialog, messagebox, ttk
 
     root = tk.Tk()
-    root.title('OpenM454   ·   VDDF 掉电监测   /   R4 可调采样率')
+    root.title('OpenM454   ·   VDDF 掉电监测   /   R5 双模式')
     root.minsize(710, 515)
     box = ttk.Frame(root, padding=(18, 12))
     box.pack(expand=True, fill='both')
     box.columnconfigure(1, weight=1)
-    ttk.Label(box, text='A2   VDDF    /    持续监测', font=('Microsoft YaHei UI', 14, 'bold')).grid(
-        row=0, column=0, columnspan=3, sticky='w')
+    switch = ttk.Frame(box)
+    switch.grid(row=0, column=0, columnspan=3, sticky='w')
+    ttk.Label(switch, text='A2   VDDF', font=('Microsoft YaHei UI', 13, 'bold')).pack(side='left', padx=(0, 14))
+    single = tk.BooleanVar(value=args.single)
+    switches = []
+    for flag, label in [(False, '持续监测'), (True, '硬件单次 100M')]:
+        btn = ttk.Radiobutton(switch, text=label, variable=single, value=flag)
+        btn.pack(side='left', padx=(0, 12))
+        switches.append(btn)
     ttk.Label(box, text='开始前请关闭 DSWave', foreground='#566675').grid(row=0, column=1, columnspan=2, sticky='e')
     options = ttk.Frame(box)
     options.grid(row=1, column=0, columnspan=3, sticky='ew', pady=(6, 9))
     mv, us, folder = [tk.StringVar(value=str(v)) for v in (args.mv, args.us, args.out)]
     msa, ram, post = [tk.StringVar(value=str(v)) for v in (args.msa, args.ram_mb, args.post_s)]
-    fields = []
+    fields = list(switches)
     read_only = []
-    rates = ttk.Frame(options)
+    continuous = ttk.Frame(options)
+    continuous.pack(fill='x')
+    fixed = ttk.Frame(options)
+    ttk.Label(fixed, text='模拟 100 MSa/s    A0 MOBUCK_SW ×10    A1 VDDP / A2 VDDF / A3 VDDC ×1').pack(anchor='w')
+    ttk.Label(fixed, text='数字 200 MSa/s    D0 SLEEP_IO    D1 NORMAL_IO    D2 VDDF    ·    0.6 V').pack(anchor='w')
+    ttk.Label(fixed, text='A2 常规下降沿    ·    触发前 700 ms / 后 300 ms    ·    读回整帧后过滤，重布防有空窗',
+              foreground='#945121').pack(anchor='w', pady=(5, 0))
+    rates = ttk.Frame(continuous)
     rates.pack(fill='x')
     for label, var, values in [('采样率 (MSa/s)', msa, RATES), ('缓存 (MB)', ram, BUFFERS),
                                ('确认后保留 (s)', post, None)]:
@@ -142,7 +167,7 @@ def panel(args):
         fields.append(ctrl)
     channels = {}
     for group, labels in [('模拟', ANALOG), ('数字', DIGITAL)]:
-        row = ttk.Frame(options)
+        row = ttk.Frame(continuous)
         row.pack(fill='x', pady=(6, 0))
         ttk.Label(row, text=group, width=6).grid(row=0, column=0, sticky='w')
         for i, (key, text) in enumerate(labels.items()):
@@ -153,12 +178,17 @@ def panel(args):
                 cb.configure(state='disabled')
             else:
                 fields.append(cb)
-    ttk.Label(options, text='A0 ×10 / 20 MHz    ·    A1–A3 ×1    ·    数字门限 0.6 V    ·    A2 固定为触发源',
+    ttk.Label(continuous, text='A0 ×10 / 20 MHz    ·    A1–A3 ×1    ·    数字门限 0.6 V    ·    A2 固定为触发源',
               foreground='#566675').pack(anchor='w', pady=(4, 0))
     estimate = ttk.Label(options)
     estimate.pack(anchor='w', pady=(4, 0))
 
     def acquisition():
+        if single.get():
+            return vddf_single.Single()
+        return stream_profile()
+
+    def stream_profile():
         return Profile(int(msa.get()), int(ram.get()),
                        ','.join(k for k, v in channels.items() if v.get()), float(post.get()))
 
@@ -198,6 +228,9 @@ def panel(args):
             kind, width, count = parameters()
             hint.set(describe(kind, width, count, profile.hz))
             n = profile.validate(float(mv.get()), kind, width, count)
+            if single.get():
+                estimate.configure(foreground='#006962', text='1 秒 / 帧    ·    约 475 MB    ·    仅保存确认或待复核帧')
+                return
             estimate.configure(foreground='#006962', text=(
                 '预计可持续    %.3f MB/s    ·    缓存 %.2f s    ·    跌落前约 %.2f s    ·    间隔 %g ns' %
                 (profile.data_mb_s, profile.window, profile.pre_s(n), 1000 / profile.msa)))
@@ -230,14 +263,16 @@ def panel(args):
     browse.grid(row=6, column=2, padx=(10, 0))
     fields.append(browse)
     retries = tk.StringVar(value=str(args.retries if cli.is_forever(args.duration) else 0))
-    ttk.Label(box, text='STALL 自动重试次数').grid(row=7, column=0, sticky='w')
+    retry_label = ttk.Label(box, text='STALL 自动重试次数')
+    retry_label.grid(row=7, column=0, sticky='w')
     retry_box = ttk.Spinbox(box, from_=0, to=10, width=5, textvariable=retries, state='readonly')
     retry_box.grid(row=7, column=1, sticky='w', pady=5)
     if cli.is_forever(args.duration):
         fields.append(retry_box)
     else:
         retry_box.configure(state='disabled')
-    ttk.Label(box, text='0 关闭重试，恢复期间有采集空窗').grid(row=7, column=1, columnspan=2, padx=(84, 0), sticky='w')
+    retry_note = ttk.Label(box, text='0 关闭重试，恢复期间有采集空窗')
+    retry_note.grid(row=7, column=1, columnspan=2, padx=(84, 0), sticky='w')
     status = tk.StringVar(value=args.notice or '就绪   ·   先等 A2 正常，再判断下跌。带宽为估算值，请先试采。')
     reading = tk.StringVar(value='VDDF   —')
     history = tk.StringVar(value='已恢复 0 次')
@@ -258,6 +293,11 @@ def panel(args):
     def worker(params):
         try:
             folder_path, threshold, width, cal, retry_limit, kind, count, profile = params
+            if isinstance(profile, vddf_single.Single):
+                code = record(folder_path, threshold, width, cal, messages.put, duration=args.duration,
+                              cancel=cancel, mode=kind, points=count, profile=profile)
+                messages.put({'exit': code})
+                return
             completed = False
 
             def publish(doc):
@@ -272,6 +312,8 @@ def panel(args):
             if not completed and not cancel.is_set():
                 messages.put({'error': {'message': '采集已结束，未收到波形文件。请检查设备连接和保存目录。'}})
             messages.put({'exit': code})
+        except DscopeError as exc:
+            messages.put({'error': exc.to_dict(), 'exit': exc.exit_code})
         except Exception as exc:
             messages.put({'error': {'message': str(exc)}, 'exit': 1})
 
@@ -288,7 +330,13 @@ def panel(args):
     def save():
         try:
             path, threshold, width, _, retry, kind, count, profile = validated()
-            settings = dict(vars(profile), mv=threshold, us=width, points=count, retries=retry, mode=kind)
+            is_single = isinstance(profile, vddf_single.Single)
+            if is_single:
+                try:
+                    profile = stream_profile()
+                except ValueError:
+                    profile = Profile()
+            settings = dict(vars(profile), single=is_single, mv=threshold, us=width, points=count, retries=retry, mode=kind)
             if path != (Path(ROOT) / 'captures').resolve():
                 settings['out'] = str(path)
             save_settings(settings)
@@ -305,7 +353,9 @@ def panel(args):
         for widget in fields + [begin]:
             widget.configure(state='disabled')
         cancel.clear()
-        history.set('已恢复 0 次')
+        history.set('等待硬件采集' if single.get() else '已恢复 0 次')
+        if single.get():
+            end.configure(state='normal')
         counters.set('本段统计   —')
         status.set('正在连接 M454…')
         reading.set('VDDF   —')
@@ -313,6 +363,10 @@ def panel(args):
 
     def stop():
         cancel.set()
+        if single.get():
+            end.configure(state='disabled')
+            status.set('正在结束等待，已开始读回的帧将完成检查并保存。')
+            return
         try:
             if active:
                 Path(cli.STOP_REQUEST).touch()
@@ -328,6 +382,22 @@ def panel(args):
         nonlocal active, poll_id
         while not messages.empty():
             msg = messages.get_nowait()
+            if 'shot' in msg:
+                row = msg['shot']
+                state = row['state']
+                counters.set('已过滤 %d 帧' % row['filtered_frames'])
+                if state == 'waiting':
+                    elapsed = row['readout_to_restart_s']
+                    history.set('最近读回至重新启动约 %.3f 秒，另需预填充约 0.7 秒' % elapsed if elapsed
+                                else '先填充约 0.7 秒预触发数据，再等待 A2 下降沿')
+                if not cancel.is_set():
+                    text = {'opening': '正在连接 M454…', 'waiting': '硬件单次等待中，触发前无实时电压读数',
+                            'reading': '正在读回整帧并复核 A2…', 'rearm': '该帧未达条件，正在重新布防…',
+                            'saving': '正在保存波形…', 'timeout': '等待超时，未保存波形。'}
+                    if state in text:
+                        status.set(text[state])
+                if state == 'cancelled':
+                    status.set('已停止等待，没有待保存的帧。')
             if 'session' in msg:
                 row = msg['session']
                 state = row['state']
@@ -368,7 +438,14 @@ def panel(args):
             if 'event' in msg:
                 status.set('已确认低压，起点 %.7f s，正在保留后续波形…' % msg['event']['fall_s'])
             path = msg.get('files', {}).get('npz')
-            if path:
+            if path and 'single' in msg:
+                result = msg['hook']['result']
+                reason = msg['single']['disposition']
+                reading.set({'confirmed': '已确认低压', 'incomplete': '证据不足，已保留待复核帧',
+                             'cancelled_frame': '已停止，保留最后读回帧'}[reason])
+                history.set('硬件单次    ·    已过滤 %d 帧' % msg['single']['filtered_frames'])
+                status.set('已保存    ' + path)
+            elif path:
                 result = msg.get('hook', {}).get('result', {})
                 if result.get('post_complete'):
                     state = '低压已确认并保存'
@@ -414,6 +491,28 @@ def panel(args):
     save_btn = ttk.Button(actions, text='保存配置', command=save)
     save_btn.pack(side='left')
     fields.append(save_btn)
+    def switch_view(*_):
+        continuous.pack_forget()
+        fixed.pack_forget()
+        shot = single.get()
+        (fixed if shot else continuous).pack(fill='x', before=estimate)
+        for widget in (retry_box, retry_label, retry_note):
+            if shot:
+                widget.grid_remove()
+            else:
+                widget.grid()
+        end.configure(text='停止等待' if shot else '停止并保存')
+        begin.configure(text='开始单次' if shot else '开始监测')
+        reading.set('VDDF   —')
+        counters.set('本段统计   —')
+        history.set('单次模式不自动重试 USB 错误' if shot else '已恢复 0 次')
+        status.set('先关闭 DSWave。短脉冲会自动重新布防。' if shot else '就绪，先等 A2 正常，再判断下跌。')
+        show_rule()
+
+    single.trace_add('write', switch_view)
+    switch_view()
+    if args.notice:
+        status.set(args.notice)
     root.protocol('WM_DELETE_WINDOW', close)
     poll()
     root.mainloop()
@@ -437,9 +536,13 @@ def main():
     parser.add_argument('--ram-mb', type=int, choices=BUFFERS, default=1000)
     parser.add_argument('--channels', default=DEFAULT_CHANNELS, help='comma-separated channels, A2 required')
     parser.add_argument('--post-s', type=float, default=1.0, help='seconds after qualification')
+    parser.add_argument('--single', action='store_true', help='100 MSa/s buffered A2 falling-edge shots')
     args = parser.parse_args()
+    if args.single and any(item.split('=')[0] in ('--msa', '--ram-mb', '--post-s', '--channels', '--retries')
+                           for item in sys.argv[1:]):
+        parser.error('--single has fixed rates, channels and window; stream settings do not apply')
     try:
-        profile = Profile(args.msa, args.ram_mb, args.channels, args.post_s)
+        profile = vddf_single.Single() if args.single else Profile(args.msa, args.ram_mb, args.channels, args.post_s)
         profile.validate(args.mv, args.mode, args.us, args.points)
     except ValueError as exc:
         parser.error(str(exc))
@@ -450,6 +553,9 @@ def main():
                           retries=args.retries, mode=args.mode, points=args.points, profile=profile)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
+        except DscopeError as exc:
+            print(json.dumps({'ok': False, 'error': exc.to_dict()}), flush=True)
+            return exc.exit_code
     args.notice = restore(args) if len(sys.argv) == 1 else ''
     panel(args)
 

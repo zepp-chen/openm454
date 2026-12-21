@@ -792,7 +792,9 @@ class Scope:
         if getattr(st, 'cal', False) and self.dev is not None:
             calib.check_unit(calib.active(), self.dev.zero_info)
 
-    def capture(self, st):
+    def capture(self, st, *, stop_wait=None, on_readout=None):
+        # Optional callbacks apply to the initial trigger wait only. Once the
+        # device starts sending an acquired frame, always finish the readout.
         self._check_link()
         self._cal_check(st)
         repeat = repeat_plan(st)
@@ -809,8 +811,23 @@ class Scope:
         repeat_guards(st, hal, geom, repeat)
         # repeat: every frame is its own acquisition (and, triggered, waits up to `wait` for its own trigger)
         collect = repeat_collect_timeout(geom, repeat, wait if triggered_wanted else None)
-        raw = self._run(prog, geom, self._head_wait(geom, wait if triggered_wanted else 2.0), collect,
-                        **({'repeat_frames': repeat} if repeat else {}))
+        options = {'repeat_frames': repeat} if repeat else {}
+        if stop_wait is not None or on_readout is not None:
+            reading = False
+
+            def received(_):
+                nonlocal reading
+                if not reading:
+                    reading = True
+                    if on_readout is not None:
+                        on_readout()
+
+            options['on_chunk'] = received
+            if stop_wait is not None:
+                options['stop_flag'] = lambda: not reading and stop_wait()
+        raw = self._run(prog, geom, self._head_wait(geom, wait if triggered_wanted else 2.0), collect, **options)
+        if stop_wait is not None and raw.stopped and raw.head is None:
+            raise DscopeError('STOPPED', 'stopped while waiting for a trigger')
         attempts.append(('triggered' if triggered_wanted else 'forced') if raw.head else 'no-trigger')
         if raw.head is None:
             self._overdriven = True             # no data to check: an input may have been saturated while waiting
@@ -1158,7 +1175,7 @@ class Scope:
                'samples': n, 'duration_s': n / rate if rate else 0.0,
                'triggered': bool(raw.triggered), 'attempts': attempts,
                'stop': getattr(raw, 'stop', None), **queue_depth(raw),
-               'handshakes': len(getattr(raw, 'handshakes', [])),
+               'handshakes': len(getattr(raw, 'handshakes', [])) + getattr(raw, 'polls_dropped', 0),
                'complete': self._check_complete(raw, geom),
                'digital_samples': n_d if frame['digital'] else None,
                'elapsed_ms': round((time.time() - t_begin) * 1000)}

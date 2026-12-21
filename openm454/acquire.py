@@ -146,7 +146,8 @@ class RawCapture:
         self.timed_out = False
         self.aborted = False      # ended early: abort() / shutdown() / SIGINT / stop_flag
         self.stopped = False      # ... by the caller's stop_flag (a user stop request)
-        self.ep84 = []            # every EP 0x84 handshake byte, in order (None = timeout)
+        self.polls_dropped = 0
+        self.ep84 = []            # retained EP 0x84 handshake bytes (None = timeout)
         self.handshakes = []      # (ms after start, 'poll'|'stop', [bytes])
         self.progress = []        # raw R 0x02 values from the progress polls
         self.stop = None          # 'normal' | 'error' | None (never started)
@@ -513,6 +514,13 @@ class Engine:
                         cap.ep84 += rec
                         cap.handshakes.append((round((now - cap.t_start) * 1000, 1), 'poll', rec))
                     cap.progress.append(v)
+                    # Hours waiting for a single edge would otherwise retain millions
+                    # of diagnostic tuples. Keep recent polls and the total count.
+                    if len(cap.progress) >= 8192:
+                        cap.polls_dropped += 4096
+                        del cap.progress[:4096]
+                        del cap.handshakes[:4096]
+                        cap.ep84 = [b for _, _, reply in cap.handshakes for b in reply]
             elif deadline is not None and now > deadline:
                 cap.timed_out = True
                 return None
