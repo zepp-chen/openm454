@@ -188,7 +188,10 @@ def main():
         v.trace_add('write', update)
     update()
 
+    poll_id = None
+
     def poll():
+        nonlocal poll_id
         while not events.empty():
             msg = events.get_nowait()
             if 'done' in msg:
@@ -214,12 +217,13 @@ def main():
                               'saving': '正在保存波形…'}.get(state)
                     if notice:
                         status.set(notice)
-        root.after(120, poll)
+        poll_id = root.after(120, poll)
 
     def close():
         if busy:
             messagebox.showinfo('采集中', '请先停止等待或等本次读回完成。')
         else:
+            root.after_cancel(poll_id)
             root.destroy()
 
     root.protocol('WM_DELETE_WINDOW', close)
