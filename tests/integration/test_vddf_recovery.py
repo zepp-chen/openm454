@@ -61,7 +61,10 @@ def test_resume_then_confirm(tmp_path, replay, monkeypatch):
     monkeypatch.setattr(session, '_wait', lambda *a: True)
     first = segment(tmp_path, 1)
     second = segment(tmp_path, 2, False)
-    assert run(first, second) == 0
+    assert run(first, second, profile=vddf.Profile(20, 500, 'A1,A2,D1', 1.5)) == 0
+    for call in launch.call_args_list:
+        assert '20M' in call.args[0] and '500MB' in call.args[0] and 'A1,A2,D1' in call.args[0]
+        assert call.kwargs['env']['OPENM454_VDDF_POST'] == '1.5'
     assert launch.call_count == 2
     assert 'OPENM454_VDDF_RETRY' not in launch.call_args_list[0].kwargs['env']
     assert launch.call_args.kwargs['env']['OPENM454_VDDF_RETRY'] == '1'

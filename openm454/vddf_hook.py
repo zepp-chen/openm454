@@ -25,10 +25,10 @@ def required_points(rate, mode, low_us, points):
 class Monitor:
     """Latch the first qualified fall. Times are sample indices, never host time."""
 
-    def __init__(self, level_v, low_us, post_s=1.0, *, mode='duration', points=2):
+    def __init__(self, level_v, low_us, post_s=1.0, *, mode='duration', points=2, rate=10_000_000):
         if not (0 < level_v < 2.4 and 0 <= post_s <= 10):
             raise ValueError('电压阈值须大于 0 且小于 2400 mV，触发后时长须在 0 至 10 秒之间')
-        required_points(10_000_000, mode, low_us, points)
+        required_points(rate, mode, low_us, points)
         self.mode, self.points = mode, points
         self.level_v, self.low_us, self.post_s = level_v, low_us if mode == 'duration' else None, post_s
         self.seen = self.short = self.tail = self.longest = 0
@@ -120,6 +120,8 @@ def setup(info):
     global monitor
     monitor = Monitor(float(os.getenv('OPENM454_VDDF_MV', '580')) / 1000,
                       float(os.getenv('OPENM454_VDDF_US', '10')),
+                      post_s=float(os.getenv('OPENM454_VDDF_POST', '1')),
+                      rate=info['rate_hz'],
                       mode=os.getenv('OPENM454_VDDF_MODE', 'duration'),
                       points=int(os.getenv('OPENM454_VDDF_POINTS', '2')))
     monitor.setup(info)

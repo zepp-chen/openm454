@@ -61,8 +61,8 @@ def test_profile(tmp_path, monkeypatch):
     args = cli.build_parser().parse_args(vddf.log_args(tmp_path))
     st, plan = cli.log_plan(args, defer=True)
     assert plan['ram_ring'] and plan['ram_window_s'] > 7 and plan['duration_s'] is None
-    assert plan['rate_hz'] == 10e6 and plan['data_mb_s'] == 42.5
-    assert st.analog == ['A0', 'A1', 'A2', 'A3'] and st.digital == ['D0', 'D2']
+    assert plan['rate_hz'] == 25e6 and plan['data_mb_s'] == 109.375
+    assert st.analog == ['A0', 'A1', 'A2', 'A3'] and st.digital == ['D0', 'D1', 'D2']
     assert plan['_scale']['A0']['probe'] == 10 and plan['_scale']['A2']['probe'] == 1
 
 
@@ -81,7 +81,8 @@ def test_trial_summary(tmp_path, monkeypatch):
     assert launch.call_args.kwargs['env']['OPENM454_VDDF_MV'] == '590'
     assert launch.call_args.kwargs['env']['OPENM454_VDDF_US'] == '20'
     assert reports[0]['vddf'] == reports[1]['vddf'] == dict(threshold_mv=590, low_us=20, post_s=1,
-                                                            mode='duration', required_points=201)
+                                                            mode='duration', required_points=501, rate_hz=25_000_000,
+                                                            ram_mb=1000, channels=vddf.DEFAULT_CHANNELS.split(','))
     assert json.loads(path.with_suffix('.json').read_text()) == reports[1]
 
 
@@ -155,7 +156,7 @@ def test_pending_pulse_not_double_counted_or_filtered_early():
     assert [s['short_pulses'] for s in snapshots] == [0, 0, 0, 1]
     assert result['longest_us'] == .3 and result['event'] is None
     assert '脉宽未知' in vddf.summary(snapshots[0])
-    assert '101' in vddf.describe('duration', 10, 2)
+    assert '251' in vddf.describe('duration', 10, 2)
 
 
 @pytest.mark.parametrize('bad', [0, -1, 1.5, 10000001])
@@ -180,3 +181,63 @@ def test_hook_modes_and_stats_do_not_issue_spurious_events(monkeypatch, mode, co
     result = push(np.array([120, 120, 120], np.uint8))
     assert result['required_points'] == count and result['mode'] == mode
     assert result['confirmed_sample'] == 10000000 + count - 1
+
+
+@pytest.mark.parametrize('rate,channels,mb', [
+    (1, 'A2', 1), (5, 'A2,D1', 5.625), (10, 'A0,A1,A2,A3,D0,D2', 42.5),
+    (20, 'A0,A1,A2,A3,D0,D1,D2', 87.5), (25, 'A0,A1,A2,A3,D0,D1,D2,D3,D4,D5,D6,D7', 125),
+    (50, 'A1,A2,D0,D1,D2', 118.75), (100, 'A2,D0,D1,D2', 137.5)])
+def test_profiles_match_logger(tmp_path, monkeypatch, rate, channels, mb):
+    monkeypatch.setattr(host, 'HOST_FILE', str(tmp_path / 'host.json'))
+    profile = vddf.Profile(rate, 1000, channels)
+    assert profile.validate(580, 'duration', 100, 2) == rate * 100 + 1
+    args = cli.build_parser().parse_args(profile.log_args(tmp_path))
+    st, plan = cli.log_plan(args, defer=True)
+    assert st.analog + st.digital == channels.split(',')
+    assert plan['rate_hz'] == profile.hz
+    assert plan['data_mb_s'] == profile.data_mb_s == mb
+    assert plan['ram_window_s'] == round(profile.window, 3)
+    assert plan['verdict'] == 'sustained'
+    assert ('--bw20' in profile.log_args(tmp_path)) == ('A0' in channels)
+
+
+@pytest.mark.parametrize('args', [(25, 300, 'D0'), (25, 300, 'A2,A2'), (25, 300, 'A2,D9'),
+                                   (25, 300, 'A2,D0', -1), (25, 300, 'A2,D0', float('nan')),
+                                   (100, 1000, 'A1,A2'), (25, 300, 'A0,A1,A2,A3', 3)])
+def test_bad_profiles(args):
+    with pytest.raises(ValueError):
+        vddf.Profile(*args).validate(580, 'duration', 100, 2)
+
+
+@pytest.mark.parametrize('rate,width,count', [(25, .1, 4), (25, 100, 2501), (100, .1, 11), (10, 10, 101)])
+def test_rate_qualification_and_post(monkeypatch, rate, width, count):
+    monkeypatch.setenv('OPENM454_VDDF_US', str(width))
+    monkeypatch.setenv('OPENM454_VDDF_POST', '0.000002')
+    monkeypatch.setenv('OPENM454_VDDF_MODE', 'duration')
+    scale = {'A2': {'zero_code': 100, 'volts_per_code': .01, 'probe': 1}}
+    hook = Hook(vddf_hook.__file__)
+    hz = int(rate*1e6)
+    hook.setup(dict(rate_hz=hz, scale=scale))
+
+    def push(samples):
+        return hook.call(Block({'A2': np.array(samples, np.uint8)}, 0, len(samples), hz, scale, ['A2'], []))
+
+    assert push([180] + [120]*(count-1)) is None
+    event = push([120])
+    assert event['required_points'] == count and not event['stop']
+    assert push([180]*(2*rate-1)) is None
+    assert push([180])['stop']
+
+
+def test_settings_round_trip(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(vddf, 'CONFIG', tmp_path / 'state' / 'vddf_r4.json')
+    values = dict(vars(vddf.Profile(50, 500, 'A1,A2,D1', 2)), retries=0, mode='points',
+                  points=23, mv=600, us=100)
+    args = SimpleNamespace(out=tmp_path)
+    vddf.save_settings(values)
+    assert '已加载' in vddf.restore(args)
+    assert vars(args) == dict(values, out=tmp_path)
+    vddf.CONFIG.write_text('bad')
+    assert '无效' in vddf.restore(args)
+    assert vars(args) == dict(values, out=tmp_path)
