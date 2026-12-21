@@ -1,4 +1,4 @@
-"""A2 undervoltage qualifier for the watch profile. Loaded by log --hook."""
+"""Undervoltage qualifier for the watch profile. Loaded by log --hook."""
 import math
 import os
 from decimal import Decimal
@@ -48,7 +48,7 @@ class Monitor:
             volts = (np.arange(256) - scale['zero_code']) * scale['volts_per_code'] * scale['probe']
             self.low = volts < self.level_v
             if not self.low.any() or self.low.all():
-                raise ValueError('VDDF threshold outside the A2 input range')
+                raise ValueError(f'VDDF threshold outside the {self.channel} input range')
         self.intervals = required_points(self.rate, self.mode, self.low_us, self.points) - 1
         self.post = math.ceil(Decimal(str(self.rate)) * Decimal(str(self.post_s)))
         self.next_report = self.rate

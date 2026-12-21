@@ -1,4 +1,4 @@
-"""Independent D2 power rail single-shot monitor for the SIMOBUCK bench."""
+"""Independent power rail single-shot monitor for the SIMOBUCK bench."""
 import json
 import os
 from pathlib import Path
@@ -21,6 +21,15 @@ def check_level(mv, profile_type=shot.VddcSingle):
     st.duration, st.trig_mode, st.timeout = .01, 'force', 3
     with shot.Scope() as scope:
         cap = scope.capture(st)
+    if profile.source == 'A3':
+        if not cap.meta['acq']['complete'] or not len(cap.analog.get('A3', ())):
+            raise ValueError('没有完整的 A3 波形，请检查仪器连接')
+        samples = cap.volts('A3') * 1000
+        low, mean, high = samples.min(), samples.mean(), samples.max()
+        verdict = ('全程低于门限，请核对 VDDF 测点、供电和探头倍率。' if high < mv else
+                   '短测期间有越限，请检查波形与接地。' if low < mv else
+                   '短测期间未低于门限，可做正常关机验证。')
+        return f'A3 VDDF  最低 {low:.1f} / 均值 {mean:.1f} / 最高 {high:.1f} mV。{verdict}'
     bits = cap.digital.get('D2')
     if not cap.meta['acq']['complete'] or bits is None or not len(bits):
         raise ValueError('没有完整的 D2 数据，请核对数字排线和 USB')
@@ -56,15 +65,20 @@ def main(profile_type=shot.VddcSingle):
     from tkinter import ttk, filedialog, messagebox
 
     rail = profile_type.rail
+    ch = profile_type.source
+    analog = ch == 'A3'
+    kind = '模拟' if analog else '数字'
+    check_label = '检查 A3 电压' if analog else '检查 D2 电平'
+    a3 = profile_type().signals['A3']
     config = Path(ROOT) / 'state' / profile_type.config_name
     default_out = Path(ROOT) / 'captures' / profile_type.output_dir
     root = tk.Tk()
-    root.title(f'OpenM454  ·  R6.1    /    {rail} 数字触发')
+    root.title(f'OpenM454  ·  R6.2    /    {ch} {rail} {kind}触发')
     box = ttk.Frame(root, padding=18)
     box.pack(fill='both', expand=True)
     box.columnconfigure(1, weight=1)
     init = {}
-    notice = '先关闭 DSWave 和其他采集程序。手表开机后先检查 D2 电平。'
+    notice = f'先关闭 DSWave 和其他采集程序。手表开机后先点“{check_label}”。'
     if config.exists():
         try:
             saved = json.loads(config.read_text(encoding='utf8'))
@@ -86,13 +100,15 @@ def main(profile_type=shot.VddcSingle):
         opts = {'text': text} if isinstance(text, str) else {'textvariable': text}
         ttk.Label(box, **opts, **kw).grid(row=row, column=0, columnspan=3, sticky='w', pady=4)
 
-    line(0, f'D2   {rail}     /     硬件单次下降沿', font=('Microsoft YaHei UI', 15, 'bold'))
-    line(1, 'A0  SIMOBUCK_SW ×10 · 20 MHz      A1  VDDC_LV      A2  VDDRF      A3  VDDS')
-    line(2, 'A1–A3 ×1 全带宽    ·    模拟各 100 MSa/s    ·    仅 D2 数字 400 MSa/s')
-    line(3, '触发前 700 ms / 后 300 ms    ·    约 450 MB    ·    重新布防期间有采集空窗', foreground='#855020')
+    line(0, f'{ch}   {rail}     /     硬件单次下降沿', font=('Microsoft YaHei UI', 15, 'bold'))
+    line(1, f'A0  SIMOBUCK_SW ×10 · 20 MHz      A1  VDDC_LV      A2  VDDRF      A3  {a3}')
+    inputs_note = '数字通道已关闭' if analog else '仅 D2 数字 400 MSa/s'
+    line(2, f'A1–A3 ×1 全带宽    ·    模拟各 100 MSa/s    ·    {inputs_note}')
+    line(3, f'触发前 700 ms / 后 300 ms    ·    约 {400 if analog else 450} MB    ·    重新布防期间有采集空窗',
+         foreground='#855020')
     inputs = []
-    for i, (label, var) in enumerate([('手表编号', unit), ('D2 数字门限 (mV)', mv),
-                                       ('持续低电平 (µs)', us), ('波形根目录', folder)], 4):
+    for i, (label, var) in enumerate([('手表编号', unit), (f'{ch} {kind}门限 (mV)', mv),
+                                       ('低于门限 (µs)' if analog else '持续低电平 (µs)', us), ('波形根目录', folder)], 4):
         ttk.Label(box, text=label).grid(row=i, column=0, sticky='w', padx=(0, 12), pady=5)
         w = (ttk.Combobox(box, values=UNITS, textvariable=unit, state='readonly') if i == 4
              else ttk.Entry(box, textvariable=var, width=48))
@@ -107,7 +123,8 @@ def main(profile_type=shot.VddcSingle):
     pick = ttk.Button(box, text='浏览', command=browse)
     pick.grid(row=7, column=2, padx=(10, 0))
     line(8, rule, foreground='#006962')
-    line(9, f'D2 只接 {rail}，默认门限 {profile_type.default_mv} mV。若全低，请先核对飞线电压和数字地。')
+    line(9, 'A3 接 VDDF，使用 ×1 探头和直流耦合。请核对开机电压。' if analog else
+         f'D2 只接 {rail}，默认门限 {profile_type.default_mv} mV。若全低，请先核对飞线电压和数字地。')
     ttk.Separator(box).grid(row=10, columnspan=3, sticky='ew', pady=10)
     line(11, last, foreground='#006962', wraplength=590)
     line(12, status, wraplength=590)
@@ -124,7 +141,7 @@ def main(profile_type=shot.VddcSingle):
     def update(*_):
         try:
             *_, n = params()
-            rule.set(f'D2 先高后低，需连续 {n:,} 个低样点。短脉冲恢复后自动重新布防。')
+            rule.set(f'{ch} 先达到门限，再连续 {n:,} 点低于门限。短脉冲恢复后自动重新布防。')
         except (OSError, ValueError) as exc:
             rule.set(str(exc))
 
@@ -169,7 +186,7 @@ def main(profile_type=shot.VddcSingle):
         disable(True)
         cancel.clear()
         last.set('')
-        status.set('正在短测 D2…' if check else '正在连接 M454…')
+        status.set(f'正在短测 {ch}…' if check else '正在连接 M454…')
         if not check:
             stop.configure(state='normal')
         threading.Thread(target=worker, args=(check, threshold, width, watch, path), daemon=True).start()
@@ -184,7 +201,7 @@ def main(profile_type=shot.VddcSingle):
         w.pack(side='left', padx=(0, 10))
         return w
 
-    test = button('检查 D2 电平', lambda: submit('test'))
+    test = button(check_label, lambda: submit('test'))
     start = button('开始单次', lambda: submit('start'))
     stop = button('停止等待', request_stop)
     save = button('保存配置', lambda: submit('save'))
@@ -205,7 +222,7 @@ def main(profile_type=shot.VddcSingle):
                 status.set(msg['text'])
             elif 'files' in msg:
                 info = msg['single']
-                name = {'confirmed': '已确认 D2 持续低电平', 'incomplete': '证据不足，已保留待复核帧',
+                name = {'confirmed': f'已确认 {ch} {rail} 持续低于门限', 'incomplete': '证据不足，已保留待复核帧',
                         'cancelled_frame': '已停止，保留最后一帧'}[info['disposition']]
                 last.set(f"{name}    ·    已过滤 {info['filtered_frames']} 帧")
                 status.set(msg['files']['npz'])
@@ -217,8 +234,8 @@ def main(profile_type=shot.VddcSingle):
                 if state == 'cancelled':
                     status.set('已停止等待。')
                 elif not cancel.is_set():
-                    notice = {'waiting': '预填充约 0.7 秒后等待 D2 下降沿。等待期间不显示实时电平。',
-                              'reading': '正在读回并复核 D2…', 'rearm': '正在重新布防…',
+                    notice = {'waiting': f'预填充约 0.7 秒后等待 {ch} 下降沿。等待期间没有实时读数。',
+                              'reading': f'正在读回并复核 {ch}…', 'rearm': '正在重新布防…',
                               'saving': '正在保存波形…'}.get(state)
                     if notice:
                         status.set(notice)

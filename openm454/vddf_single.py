@@ -41,6 +41,29 @@ class Single:
                         sensitivity=0, timeout=float('inf'), cal=cal)
 
 
+class VddfA3Single(Single):
+    key = 'vddf_a3'
+    rail = 'VDDF'
+    source = 'A3'
+    digital_hz = None
+    default_mv = 580
+    config_name = 'vddf_a3.json'
+    output_dir = 'VDDF_A3'
+    signals = dict(A0='SIMOBUCK_SW', A1='VDDC_LV', A2='VDDRF', A3='VDDF')
+    channels = ','.join(signals)
+
+    def __init__(self, unit='未指定'):
+        self.unit = unit
+
+    def settings(self, mv, cal):
+        return Settings(analog=list(self.signals), digital=[],
+                        vdiv=dict(A0=1, A1=.5, A2=.5, A3=.5), offset=dict(A0=1, A1=.5, A2=.5, A3=.5),
+                        bw20=['A0'], probe=dict(A0=10, A1=1, A2=1, A3=1),
+                        duration=1, rate=self.analog_hz, trig_source=self.source, trig_edge='fall',
+                        trig_level=mv / 1000, trig_mode='normal', trig_pos=self.position,
+                        sensitivity=0, timeout=float('inf'), cal=cal)
+
+
 class DigitalSingle(Single):
     source = 'D2'
     digital_hz = hz = 400_000_000
@@ -158,12 +181,12 @@ def run(folder, mv, us, cal, emit, *, mode, points, plan=False, cancel=None, tim
     cfg = dict(acquisition='single', threshold_mv=mv, low_us=us if mode == 'duration' else None,
                mode=mode, required_points=count, rate_hz=profile.hz, channels=profile.channels.split(','),
                position_pct=profile.position, post_s=.3)
-    if isinstance(profile, DigitalSingle):
+    if isinstance(profile, (DigitalSingle, VddfA3Single)):
         cfg.update(unit=profile.unit, source=profile.source, signals=profile.signals, analog_rate_hz=profile.analog_hz)
     scope = Scope()
     geometry = scope.plan(st)['geometry']
     if (geometry['analog_rate'] != profile.analog_hz or geometry['digital_rate'] != profile.digital_hz
-            or geometry['analog_depth'] != profile.analog_hz or geometry['digital_depth'] != profile.digital_hz
+            or geometry['analog_depth'] != profile.analog_hz or geometry['digital_depth'] != (profile.digital_hz or 0)
             or geometry['trig_domain'] != ('digital' if profile.source.startswith('D') else 'analog')
             or geometry['sample_index'] != profile.hz * profile.position // 100
             or geometry['loop'] or geometry['roll']):
