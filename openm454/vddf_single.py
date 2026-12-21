@@ -17,6 +17,9 @@ class Single:
     hz = 100_000_000
     channels = DEFAULT_CHANNELS
     position = 70
+    # At 100M analog / 200M digital one MSO block contains 64 analog samples.
+    # Only allow this much end cropping after a complete USB transfer.
+    max_tail_trim = 64
 
     def validate(self, mv, mode, us, points):
         if not 0 < mv < 2400:
@@ -44,7 +47,7 @@ class _Slice:
         return self.samples
 
 
-def qualify(cap, mv, mode, us, points):
+def qualify(cap, mv, mode, us, points, *, geometry=None):
     """Search the whole frame, including later falls after a short hardware trigger."""
     rate = cap.meta['analog_rate_hz']
     monitor = vddf_hook.Monitor(mv / 1000, us, 0, mode=mode, points=points, rate=rate)
@@ -60,7 +63,22 @@ def qualify(cap, mv, mode, us, points):
         event['relative_to_trigger_s'] = cap.t0('A2') + event['fall_s']
         return 'confirmed', result
     if monitor.tail or not result['armed']:
+        result['review_reason'] = 'low_at_end' if monitor.tail else 'never_high'
         return 'incomplete', result
+    if geometry is not None:
+        # Trigger alignment can trim the end even when all USB bytes arrived.
+        # Never infer a recovery from missing samples or extrapolate the trace.
+        trigger = round(-cap.t0('A2') * rate)
+        trim = geometry['analog_depth'] - len(codes)
+        result['tail_trim_samples'] = trim
+        if trigger != geometry['sample_index'] or trigger <= 0:
+            result['review_reason'] = 'trigger_position'
+        elif not 0 <= trim <= Single.max_tail_trim or len(codes) - trigger < result['required_points']:
+            result['review_reason'] = 'short_record'
+        elif monitor.low[codes[:trigger].max()]:
+            result['review_reason'] = 'no_high_before_trigger'
+        if 'review_reason' in result:
+            return 'incomplete', result
     return 'rejected', result
 
 
@@ -153,15 +171,11 @@ def run(folder, mv, us, cal, emit, *, mode, points, plan=False, cancel=None, tim
             acq = cap.meta['acq']
             if not (acq['triggered'] and acq['complete']):
                 raise ValueError('单次帧未触发或不完整，已停止，请检查仪器连接')
-            reason, result = qualify(cap, mv, mode, us, points)
-            if reason == 'rejected' and (len(cap.analog['A2']) < geometry['analog_depth']
-                                         or cap.t0('A2') >= 0):
-                # When the hardware record is clipped at the trigger, do not
-                # silently discard it as a short pulse.
-                reason = 'incomplete'
+            reason, result = qualify(cap, mv, mode, us, points, geometry=geometry)
             if reason == 'rejected' and not cancel.is_set():
                 rejected += 1
-                report('rearm', short_pulses=result['short_pulses'], longest_us=result['longest_us'])
+                report('rearm', short_pulses=result['short_pulses'], longest_us=result['longest_us'],
+                       longest_points=result['longest_points'], tail_trim_samples=result['tail_trim_samples'])
                 del cap
                 continue
             if reason == 'rejected':

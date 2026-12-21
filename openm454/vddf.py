@@ -125,7 +125,7 @@ def panel(args):
     from tkinter import filedialog, messagebox, ttk
 
     root = tk.Tk()
-    root.title('OpenM454   ·   VDDF 掉电监测   /   R5 双模式')
+    root.title('OpenM454   ·   VDDF 掉电监测   /   R5.1 双模式')
     root.minsize(710, 515)
     box = ttk.Frame(root, padding=(18, 12))
     box.pack(expand=True, fill='both')
@@ -386,6 +386,9 @@ def panel(args):
                 row = msg['shot']
                 state = row['state']
                 counters.set('已过滤 %d 帧' % row['filtered_frames'])
+                if state == 'rearm':
+                    reading.set('上帧未达条件，最长连续低电压 %d 点，帧尾少 %d 点' %
+                                (row['longest_points'], row['tail_trim_samples']))
                 if state == 'waiting':
                     elapsed = row['readout_to_restart_s']
                     history.set('最近读回至重新启动约 %.3f 秒，另需预填充约 0.7 秒' % elapsed if elapsed
@@ -444,7 +447,7 @@ def panel(args):
                 reading.set({'confirmed': '已确认低压', 'incomplete': '证据不足，已保留待复核帧',
                              'cancelled_frame': '已停止，保留最后读回帧'}[reason])
                 history.set('硬件单次    ·    已过滤 %d 帧' % msg['single']['filtered_frames'])
-                status.set('已保存    ' + path)
+                status.set(reading.get() + '    ' + path)
             elif path:
                 result = msg.get('hook', {}).get('result', {})
                 if result.get('post_complete'):

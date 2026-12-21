@@ -1,4 +1,4 @@
-"""Offline R5 single-shot tests. Do not open the scope."""
+"""Offline single-shot tests. Do not open the scope."""
 import json
 import threading
 from unittest.mock import Mock
@@ -86,7 +86,7 @@ def simulate(tmp_path, monkeypatch, seq, cancel=None):
         if isinstance(item, Exception):
             raise item
         on_readout()
-        return frame(item)
+        return item if isinstance(item, Capture) else frame(item)
 
     connect.capture = capture
     output = []
@@ -95,11 +95,15 @@ def simulate(tmp_path, monkeypatch, seq, cancel=None):
     return code, output
 
 
-def test_rearm_and_save(tmp_path, monkeypatch):
+@pytest.mark.parametrize('trim', [0, 23])
+def test_rearm_and_save(tmp_path, monkeypatch, trim):
     samples = [180]*10 + [120]*10001
-    short = np.full(shot.Single.hz, 180, np.uint8)
-    short[70_000_000:70_000_100] = 120
+    short = frame(np.full(shot.Single.hz - trim, 180, np.uint8))
+    short.meta['t0_analog_s'] = -.7
+    short.analog['A2'][70_000_000] = 120
     code, out = simulate(tmp_path, monkeypatch, [short, samples])
+    rearm = next(x['shot'] for x in out if x.get('shot', {}).get('state') == 'rearm')
+    assert rearm['tail_trim_samples'] == trim and rearm['longest_points'] == 1
     assert code == 0
     assert [x['shot']['state'] for x in out if 'shot' in x] == [
         'opening', 'waiting', 'reading', 'rearm', 'waiting', 'reading', 'saving', 'finished']
@@ -113,6 +117,35 @@ def test_rearm_and_save(tmp_path, monkeypatch):
     assert info['hook']['result']['event']['relative_to_trigger_s'] == 0
     assert info['vddf'] == cap.meta['vddf']
     assert (tmp_path/info['single']['journal']).exists()
+
+
+@pytest.mark.parametrize('trim,trigger,expected', [
+    (64, 10, 'rejected'), (65, 10, 'incomplete'), (23, 9, 'incomplete'),
+    (23, 0, 'incomplete'), (23, 10, 'rejected')])
+def test_alignment_limits(trim, trigger, expected):
+    cap = frame([180]*10 + [120] + [180]*(199-trim))
+    cap.meta['t0_analog_s'] = -trigger / shot.Single.hz
+    plan = dict(analog_depth=210, sample_index=10)
+    reason, _ = shot.qualify(cap, 580, 'points', 0, 2, geometry=plan)
+    assert reason == expected
+
+
+@pytest.mark.parametrize('samples,points,expected', [
+    ([120]*11 + [180]*10, 2, 'incomplete'),  # first high was after trigger
+    ([180]*10 + [120, 180], 3, 'incomplete'),  # not enough post-trigger samples
+    ([180]*10 + [120, 180, 120], 2, 'incomplete'),  # low at tail
+    ([180]*10 + [120, 180, 120, 120], 2, 'confirmed')])
+def test_trimmed_frame_protects_uncertain_and_real_events(samples, points, expected):
+    plan = dict(analog_depth=len(samples) + 23, sample_index=10)
+    reason, _ = shot.qualify(frame(samples), 580, 'points', 0, points, geometry=plan)
+    assert reason == expected
+
+
+def test_transport_failure_never_rearms(tmp_path, monkeypatch):
+    cap = frame([180]*10 + [120, 180])
+    cap.meta['acq']['complete'] = False
+    with pytest.raises(ValueError, match='不完整'):
+        simulate(tmp_path, monkeypatch, [cap])
 
 
 def test_tail_is_saved_not_rearmed(tmp_path, monkeypatch):
